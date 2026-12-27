@@ -15,6 +15,9 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include <math.h>
 
 void app_main(void)
 {
@@ -43,10 +46,39 @@ void app_main(void)
     .atten = ADC_ATTEN_DB_6,
     };
     ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL_0, &config));
+    adc_cali_line_fitting_config_t cali_config = {
+    .unit_id = ADC_UNIT_1,
+    .atten = ADC_ATTEN_DB_6,
+    .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    adc_cali_handle_t cali_handle;
+    ESP_ERROR_CHECK(adc_cali_create_scheme_line_fitting(&cali_config, &cali_handle));
     while (true) {
+        float ntc_resistance;
+        int calibrated_voltage;
+        float temp;
+        int16_t encoded_temp;
         ESP_ERROR_CHECK(adc_oneshot_read(adc1_handle, ADC_CHANNEL_0, &reading));
-        uint8_t high_byte = reading >> 8;
-        uint8_t low_byte = reading & 0x00FF;
+        ESP_ERROR_CHECK(adc_cali_raw_to_voltage(cali_handle, reading, &calibrated_voltage));
+        if(reading <= 4050 && reading > 50 && calibrated_voltage > 0)
+        {
+           ntc_resistance = 10000*((3130/(double)calibrated_voltage)-1); 
+           temp = 1/((1/298.15)+((1/(double)3950)*logf(ntc_resistance/10000))) - 273.15;
+           encoded_temp = roundf(temp*100);
+           printf("Temperature: %.2fC\n", temp);
+           printf("Encoded Temperature: %d\n", encoded_temp);
+        }
+        else
+        {
+            ntc_resistance = 0;
+            encoded_temp = INT16_MIN;
+            printf("Electrical Error!\n Check for a short or disconnect");
+        }
+        uint16_t temp_bits = encoded_temp;
+        uint8_t high_byte = temp_bits >> 8;
+        uint8_t low_byte = temp_bits & 0x00FF;
+        printf("Voltage Calibrated: %dmV\n", calibrated_voltage);
+        printf("NTC Resistance: %.2f ohms\n", ntc_resistance);
         printf("ADC raw: %d\n", reading);
         printf("High Byte: %02X\n", high_byte);
         printf("Low Byte: %02X\n", low_byte);
