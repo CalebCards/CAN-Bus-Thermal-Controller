@@ -1,34 +1,65 @@
 # CAN Bus Thermal Monitoring and Fan Controller
 
-A distributed embedded system using two ESP32 microcontrollers communicating over a CAN bus to monitor temperature and control a cooling fan.
+Two ESP32 boards control a 5 V cooling fan over Classical CAN. One measures temperature using a 10 kΩ NTC thermistor. The other switches the fan through a MOSFET driver and commands cooling if the sensor reports a fault or temperature messages stop.
 
-The project focuses on embedded C programming, hardware integration, real-time communication, sensor acquisition, and fault handling using ESP-IDF and FreeRTOS.
+**Bench status · December 27, 2026** — All nine controller tests passed. A separate test confirmed that frames with the wrong CAN ID cannot keep the temperature timeout from expiring.
 
-## Project Status
+> **Firmware compatibility** — Use the temperature versions of both [transmitter](transmitter/main/main.c) and [receiver](receiver/main/main.c) together. The earlier firmware sent raw ADC counts using the same ID and payload length. Mixing versions can silently produce incorrect temperatures.
 
-**In development — Two-node CAN communication operational.**
+## Fan control
 
-The transmitter currently samples a thermistor through an ADC and transmits the raw reading over CAN. The receiver reconstructs the transmitted value and displays it through a serial monitor.
+The receiver configures GPIO25 and drives it HIGH before waiting for the first message. A 3 °C gap between switching thresholds prevents rapid cycling near a single threshold.
 
-Temperature conversion, fan control, and fault handling are planned for future development.
+| Condition | Fan command |
+|---|---|
+| Startup, after GPIO initialization | ON |
+| Temperature ≥ 25 °C | ON |
+| 22 °C < temperature < 25 °C | Keep previous state |
+| Temperature ≤ 22 °C | OFF |
+| Sensor fault code received | ON immediately |
+| No accepted frame for approximately 3.1 seconds | ON |
 
-## System Architecture
+Normal control resumes on the next valid temperature. For example, after a timeout, a reading of 23 °C keeps the fan on until the temperature reaches 22 °C or below.
 
-### Node 1 — Sensor and Transmitter
+## System architecture
 
-- Samples a 10 kΩ NTC thermistor using a voltage divider.
-- Reads analog voltage through the ESP32 ADC.
-- Encodes a 12-bit ADC reading into two bytes.
-- Transmits a CAN frame every second.
+### Sensor and transmitter
 
-### Node 2 — Receiver and Controller
+The transmitter samples the divider midpoint on GPIO36 (ADC1 channel 0) with 6 dB attenuation. ESP-IDF line fitting converts the raw count to millivolts. The thermistor sits between the supply and the midpoint, with a 10 kΩ resistor from the midpoint to ground.
 
-- Receives CAN frames using the ESP32 TWAI peripheral.
-- Processes incoming messages through an interrupt-driven callback.
-- Reconstructs the original ADC reading using bitwise operations.
-- Transfers received readings to the main task using a FreeRTOS queue.
-- Displays received values through the serial monitor.
-- Will control a cooling fan based on temperature thresholds.
+The prototype uses a measured 3130 mV supply and assumes a 10 kΩ thermistor at 25 °C with a beta value of 3950 K.
+
+```text
+R_ntc = 10000 × (3130 / V_out_mV − 1)
+T_C   = 1 / (1 / 298.15 + ln(R_ntc / 10000) / 3950) − 273.15
+```
+
+Raw counts ≤ 50 or > 4050, or a nonpositive calibrated voltage, trigger a sensor fault. These limits flag suspect readings without identifying the exact electrical fault.
+
+### Receiver and controller
+
+The TWAI receive callback checks the ID, identifier format, DLC and remote request flag before combining the bytes. It copies accepted values into a five-entry FreeRTOS queue. The main task checks for the fault code, decodes signed temperatures and updates GPIO25. Rejected frames never enter the queue, so unrelated traffic cannot reset the timeout.
+
+## CAN message format
+
+| Parameter | Value |
+|---|---|
+| Bus | Classical CAN at 200 kbps |
+| Frame | Standard 11-bit ID `0x001`, data frame, DLC 2 |
+| Interval | Approximately once per second |
+| Payload | Signed 16-bit integer, high byte first |
+| Encoding | Round temperature in °C × 100 to the nearest integer |
+| Reserved fault code | `0x8000` (`INT16_MIN`) |
+| TWAI pins on both nodes | TX GPIO32, RX GPIO33 |
+
+Check for the fault code before dividing the signed value by 100. The encoding resolution is 0.01 °C. Absolute sensor accuracy has yet to be verified against a reference thermometer.
+
+| Payload (hex) | Signed value | Meaning |
+|---|---:|---|
+| `08 52` | 2130 | 21.30 °C |
+| `0A 03` | 2563 | 25.63 °C |
+| `FF 9C` | −100 | −1.00 °C (encoding example) |
+| `80 00` | −32768 | Sensor fault |
 
 ## Hardware
 
@@ -38,10 +69,9 @@ Temperature conversion, fan control, and fault handling are planned for future d
 | SN65HVD230 CAN Transceiver | 2 | CAN physical layer |
 | 10 kΩ NTC Thermistor | 1 | Temperature sensing |
 | 10 kΩ Resistor | 1 | Voltage divider |
-| 5 V Cooling Fan | 1 | Planned cooling actuator |
-| MOSFET Driver | 1 | Planned fan switching and PWM control |
-| Red LED | 1 | Planned status indicator |
-| 220 Ω Resistor | 1 | LED current limiting |
+| 5 V Cooling Fan | 1 | On/off cooling |
+| MOSFET Driver | 1 | Adafruit STEMMA MOSFET + diode driver on GPIO25 |
+| External 5 V USB supply | 1 | Fan power, measured at 5.10 V |
 
 ## Development Environment
 
@@ -52,43 +82,9 @@ Temperature conversion, fan control, and fault handling are planned for future d
 - CAN Driver — ESP-IDF TWAI
 - Target — ESP32
 
-## CAN Communication Configuration
-
-| Parameter | Configuration |
-|---|---|
-| Protocol | Classical CAN |
-| Bitrate | 200 kbps |
-| Identifier Format | Standard 11-bit |
-| Message ID | 0x001 |
-| Payload Length | 2 bytes |
-| Transmission Interval | 1000 ms nominal |
-| Byte Order | Big-endian |
-| TX GPIO | GPIO32 |
-| RX GPIO | GPIO33 |
-| ADC Input | GPIO36 (ADC1 Channel 0) |
-
-### Message Format
-
-| Byte | Description |
-|---|---|
-| Byte 0 | Upper eight bits of the 16-bit representation |
-| Byte 1 | Lower eight bits of the 16-bit representation |
-
-The 12-bit ADC reading is stored in a 16-bit representation with the upper four bits set to zero.
-
-For example, an ADC reading of 3216 is encoded as follows.
-
-| Field | Value |
-|---|---|
-| Decimal Reading | 3216 |
-| Hexadecimal Representation | 0x0C90 |
-| High Byte | 0x0C |
-| Low Byte | 0x90 |
-| Reconstructed Reading | 3216 |
-
 ## Repository Structure
 
-    CANbus-Thermal-Controller/
+    CAN-Bus-Thermal-Controller/
     ├── transmitter/
     │   ├── CMakeLists.txt
     │   └── main/
@@ -154,7 +150,7 @@ Successfully acquired repeatable raw ADC readings that responded to changes in t
 
 Initial communication attempts produced no received readings.
 
-Troubleshooting included:
+The following checks helped isolate the issue.
 
 - Measuring transceiver supply voltages.
 - Verifying CAN bus termination resistance.
@@ -163,7 +159,7 @@ Troubleshooting included:
 - Configuring a USB logic analyzer and PulseView.
 - Testing temporary diagnostic firmware to monitor CAN transmission results and controller error counters.
 
-During a successful diagnostic test, the transmitter reported:
+During a successful diagnostic test, the transmitter reported the following results.
 
 | Diagnostic | Result |
 |---|---:|
@@ -205,32 +201,42 @@ Successfully transmitted live sensor readings between two ESP32 microcontrollers
 
 The receiver reproduced the original ADC values, and warming the thermistor produced corresponding changes at the receiving node.
 
-## Future Development
+---
 
-- [x] ESP32 development environment setup
-- [x] Thermistor voltage divider
-- [x] ADC sampling
-- [x] CAN physical layer integration
-- [x] CAN frame transmission
-- [x] Interrupt-driven CAN reception
-- [x] FreeRTOS queue implementation
-- [x] End-to-end sensor data transmission
-- [ ] ADC calibration and voltage conversion
-- [ ] Thermistor resistance calculation
-- [ ] Temperature conversion to Celsius and Fahrenheit
-- [ ] Temperature-based fan activation
-- [ ] MOSFET integration
-- [ ] PWM fan speed control
-- [ ] LED status indication
-- [ ] Bidirectional CAN communication
-- [ ] CAN message filtering and validation
-- [ ] Communication timeout detection
-- [ ] Sensor fault detection
-- [ ] CAN bus error handling and recovery
-- [ ] Independent CAN traffic validation using SavvyCAN
-- [ ] Logic analyzer waveform verification
-- [ ] Electrical schematic and wiring documentation
-- [ ] Long-duration reliability testing
+### December 27, 2026 — Temperature control and fault testing
+
+Replaced raw ADC payloads with signed temperature readings. Added ADC calibration, thermistor conversion, frame validation, hysteresis and fan control. During a warming test, divider voltage rose from 1415 to 1586 mV while calculated resistance fell from 12.12 to 9.74 kΩ. The estimated temperature rose from 20.73 to 25.61 °C.
+
+#### Controller validation
+
+All nine tests passed on the physical two-node setup.
+
+| Test | Observed fan behavior |
+|---|---|
+| Start receiver without transmitter | ON |
+| Receive room temperature near 20 °C | OFF |
+| Warm to 23 °C | Stayed OFF |
+| Reach 25 °C | Turned ON |
+| Cool to 23 °C | Stayed ON |
+| Reach 22 °C | Turned OFF |
+| Disconnect thermistor | Turned ON |
+| Stop transmitter | Turned ON after approximately 3.1 seconds |
+| Restore communication below 22 °C | Turned OFF |
+
+#### CAN ID rejection
+
+Changing the transmitter ID to `0x002` stopped temperature updates. The receiver timed out and commanded the fan on despite ongoing bus traffic. Restoring `0x001` resumed normal control.
+
+## Next steps
+
+The Jhoinrch RH02 USB-to-CAN adapter has its 120 Ω termination disabled. The next bench test is to connect it as a third node, verify approximately 60 Ω across CANH and CANL with all power disconnected, and capture traffic in SavvyCAN at 200 kbps.
+
+- [ ] Verify rejection of extended frames, incorrect DLCs and remote requests.
+- [ ] Inject known temperature payloads and verify threshold behavior.
+- [ ] Compare temperature estimates against a reference thermometer.
+- [ ] Document wiring and verify waveforms with a logic analyzer.
+- [ ] Test bus-off recovery and long-duration reliability.
+- [ ] Evaluate PWM fan control, LED indication, Fahrenheit display and bidirectional CAN messaging.
 
 ## Learning Objectives
 
