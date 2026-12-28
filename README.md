@@ -1,25 +1,23 @@
 # CAN Bus Thermal Monitoring and Fan Controller
 
-Two ESP32 boards control a 5 V cooling fan over Classical CAN. One measures temperature using a 10 kΩ NTC thermistor. The other switches the fan through a MOSFET driver and commands cooling if the sensor reports a fault or temperature messages stop.
+Two ESP32 boards control a 5 V cooling fan over **250 kbps Classical CAN**. The sensor node measures temperature with a 10 kΩ NTC thermistor. The controller node adjusts fan power using PWM and commands maximum duty if the sensor reports a fault or valid messages stop arriving.
 
-**Bench status · December 27, 2026** — All nine controller tests passed. A separate test confirmed that frames with the wrong CAN ID cannot keep the temperature timeout from expiring.
-
-> **Firmware compatibility** — Use the temperature versions of both [transmitter](transmitter/main/main.c) and [receiver](receiver/main/main.c) together. The earlier firmware sent raw ADC counts using the same ID and payload length. Mixing versions can silently produce incorrect temperatures.
+**Bench testing complete · December 28, 2026.** Tests covered fan startup, variable duty, switching thresholds, frame rejection, fault response and recovery. SavvyCAN captured live traffic and replaced the sensor node during controlled tests.
 
 ## Fan control
 
-The receiver configures GPIO25 and drives it HIGH before waiting for the first message. A 3 °C gap between switching thresholds prevents rapid cycling near a single threshold.
+The receiver uses ESP32 LEDC on GPIO25 at **100 Hz with 10-bit resolution**. The fan starts at 25 °C and turns off at 22 °C. Between those thresholds, the controller keeps the previous duty.
 
-| Condition | Fan command |
+| Condition | PWM command |
 |---|---|
-| Startup, after GPIO initialization | ON |
-| Temperature ≥ 25 °C | ON |
-| 22 °C < temperature < 25 °C | Keep previous state |
-| Temperature ≤ 22 °C | OFF |
-| Sensor fault code received | ON immediately |
-| No accepted frame for approximately 3.1 seconds | ON |
+| Startup after LEDC initialization | 1023 (maximum configured duty) |
+| At or below 22 °C | 0 (off) |
+| Above 22 °C and below 25 °C | Hold previous duty |
+| 25 °C to below 30 °C | Increase linearly from 50% toward 100% |
+| At or above 30 °C | 1023 |
+| Sensor fault or 3.1 seconds without an accepted frame | 1023 |
 
-Normal control resumes on the next valid temperature. For example, after a timeout, a reading of 23 °C keeps the fan on until the temperature reaches 22 °C or below.
+At 24 °C the fan stays off if the previous reading was 20 °C. It stays at maximum duty if the previous reading was 30 °C. The same rule applies after a fault clears. A valid reading at or below 22 °C turns the fan off.
 
 ## System architecture
 
@@ -44,7 +42,7 @@ The TWAI receive callback checks the ID, identifier format, DLC and remote reque
 
 | Parameter | Value |
 |---|---|
-| Bus | Classical CAN at 200 kbps |
+| Bus | Classical CAN at 250 kbps |
 | Frame | Standard 11-bit ID `0x001`, data frame, DLC 2 |
 | Interval | Approximately once per second |
 | Payload | Signed 16-bit integer, high byte first |
@@ -52,13 +50,13 @@ The TWAI receive callback checks the ID, identifier format, DLC and remote reque
 | Reserved fault code | `0x8000` (`INT16_MIN`) |
 | TWAI pins on both nodes | TX GPIO32, RX GPIO33 |
 
-Check for the fault code before dividing the signed value by 100. The encoding resolution is 0.01 °C. Absolute sensor accuracy has yet to be verified against a reference thermometer.
+The encoding resolution is 0.01 °C. Absolute sensor accuracy has yet to be verified against a reference thermometer.
 
 | Payload (hex) | Signed value | Meaning |
 |---|---:|---|
 | `08 52` | 2130 | 21.30 °C |
 | `0A 03` | 2563 | 25.63 °C |
-| `FF 9C` | −100 | −1.00 °C (encoding example) |
+| `FC 18` | −1000 | −10.00 °C (injected) |
 | `80 00` | −32768 | Sensor fault |
 
 ## Hardware
@@ -69,9 +67,16 @@ Check for the fault code before dividing the signed value by 100. The encoding r
 | SN65HVD230 CAN Transceiver | 2 | CAN physical layer |
 | 10 kΩ NTC Thermistor | 1 | Temperature sensing |
 | 10 kΩ Resistor | 1 | Voltage divider |
-| 5 V Cooling Fan | 1 | On/off cooling |
+| 5 V Cooling Fan | 1 | Two-wire Adafruit mini fan (3368) |
 | MOSFET Driver | 1 | Adafruit STEMMA MOSFET + diode driver on GPIO25 |
 | External 5 V USB supply | 1 | Fan power, measured at 5.10 V |
+| Jhoinrch RH02 USB-to-CAN adapter | 1 | SavvyCAN monitoring and test frame injection |
+
+## Bench wiring
+
+- **CAN** — Connect each ESP32 TX (GPIO32) and RX (GPIO33) to its local transceiver. Join CANH to CANH, CANL to CANL and all grounds. Use one 120 Ω termination at each end. With all power disconnected, the two terminators measure about 60 Ω in parallel. Leave the RH02 R120 switch off.
+- **Sensor** — Connect the thermistor from the transmitter’s 3.3 V rail to GPIO36 and the fixed 10 kΩ resistor from GPIO36 to ground.
+- **Fan** — Connect receiver GPIO25 to the driver input, external 5 V to V+ and supply ground to the shared ground. Connect the fan across the driver’s positive and switched negative outputs.
 
 ## Development Environment
 
@@ -99,7 +104,29 @@ Check for the fault code before dividing the signed value by 100. The encoding r
     ├── .gitignore
     └── README.md
 
-Each node is maintained as an independent ESP-IDF project and flashed separately.
+Build and flash each node separately from its project directory using ESP-IDF. Set both nodes to 250 kbps and use matching firmware revisions. Early builds used 200 kbps or sent raw ADC counts under the same message ID.
+
+## Reproduce the bench tests
+
+1. Connect the RH02 as a third node. In SavvyCAN V208, select LAWICEL / SLCAN, the adapter’s COM port, serial speed 115200 and CAN speed 250000.
+2. Load `docs/thermal_controller.dbc` in the DBC File Manager and enable **Interpret Frames**. The `ThermalData` message contains one signed Motorola signal starting at bit 7, with length 16, factor 0.01 and offset 0. A captured payload of `08 A4` decoded to 22.12 °C.
+3. For injection, stop the physical transmitter and keep the receiver running. In Frame Sender, use bus 0, ID `0x001`, length 2 and trigger `1000ms`. Leave **Ext** and **Rem** unchecked. Enable one row at a time.
+4. Send the payloads below in order. Check the receiver’s serial output and fan behavior. Disable the sender before restoring the physical transmitter.
+
+| Payload | Temperature or event | Expected fan command |
+|---|---|---|
+| `07 D0` | 20 °C | Off |
+| `09 C4` | 25 °C | Start from rest at 50% |
+| `0A 28`, `0A 8C`, `0A F0`, `0B 54` | 26, 27, 28, 29 °C | 60%, 70%, 80%, 90% respectively |
+| `0B B8` | 30 °C | Maximum |
+| `09 60` | 24 °C | Hold maximum |
+| `08 34` | 21 °C | Off |
+| `80 00` | Sensor fault | Maximum |
+| `07 D0`, then stop transmission | 20 °C, then silence | Off, then maximum after about 3.1 seconds |
+
+**DBC limitation** — SavvyCAN displayed `80 00` as −327.68 °C during testing. The receiver recognizes the reserved code before scaling and reports a sensor fault.
+
+
 
 ## Development Log
 
@@ -227,16 +254,32 @@ All nine tests passed on the physical two-node setup.
 
 Changing the transmitter ID to `0x002` stopped temperature updates. The receiver timed out and commanded the fan on despite ongoing bus traffic. Restoring `0x001` resumed normal control.
 
-## Next steps
+---
 
-The Jhoinrch RH02 USB-to-CAN adapter has its 120 Ω termination disabled. The next bench test is to connect it as a third node, verify approximately 60 Ω across CANH and CANL with all power disconnected, and capture traffic in SavvyCAN at 200 kbps.
+### December 28, 2026 — SavvyCAN validation and variable-speed fan control
 
-- [ ] Verify rejection of extended frames, incorrect DLCs and remote requests.
-- [ ] Inject known temperature payloads and verify threshold behavior.
-- [ ] Compare temperature estimates against a reference thermometer.
-- [ ] Document wiring and verify waveforms with a logic analyzer.
-- [ ] Test bus-off recovery and long-duration reliability.
-- [ ] Evaluate PWM fan control, LED indication, Fahrenheit display and bidirectional CAN messaging.
+Moved both ESP32 nodes to 250 kbps to match an available SLCAN bitrate. Captured live frames, checked the temperature conversion by hand and verified DBC decoding.
+
+| Bench test | Observed result |
+|---|---|
+| Signed decoding | `FC 18` printed −10.00 °C and turned the fan off |
+| Upper threshold | Fan stayed off at 24.99 °C, started at 25.00 °C and remained on at 25.01 °C |
+| Lower threshold | Fan stayed on at 22.01 °C, turned off at 22.00 °C and remained off at 21.99 °C |
+| Frame rejection | ID `0x002`, extended ID, DLC 1 and remote requests each allowed the timeout to expire despite continuous traffic |
+| Recovery | Restoring valid 20 °C messages cleared the timeout and turned the fan off |
+| PWM control | Fan started from rest at 50% and responded to the 25–30 °C sweep. Sensor faults and timeouts commanded maximum duty |
+
+#### PWM frequency selection
+
+| Frequency | Duty | Observation |
+|---|---|---|
+| 25 kHz | 50% | Stalled even after a one-second startup boost |
+| 25 kHz | 80% | Failed to start from rest |
+| 25 kHz | 99.9% | Spun |
+| 1 kHz | 50% | Spun with an audible whine |
+| 100 Hz | 50% | Started from rest and ran quietly |
+
+Selected 100 Hz for this fan. Duty percentages describe the electrical command. Fan rotation and noise were observed qualitatively, without RPM measurements.
 
 ## Learning Objectives
 
