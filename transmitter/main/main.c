@@ -31,7 +31,7 @@ void app_main(void)
     twai_onchip_node_config_t node_config = {
     .io_cfg.tx = 32,             // TWAI TX GPIO pin
     .io_cfg.rx = 33,             // TWAI RX GPIO pin
-    .bit_timing.bitrate = 200000,  // 200 kbps bitrate
+    .bit_timing.bitrate = 250000,  // 250 kbps bitrate
     .tx_queue_depth = 5,     // Transmit queue depth set to 5
     .io_cfg.quanta_clk_out = -1,
     .io_cfg.bus_off_indicator = -1,
