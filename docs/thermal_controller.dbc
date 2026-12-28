@@ -1,0 +1,6 @@
+BU_: SensorNode ControllerNode
+
+BO_ 1 ThermalData: 2 SensorNode
+ SG_ Temperature : 7|16@0- (0.01,0) [-327.67|327.67] "C" ControllerNode
+
+VAL_ 1 Temperature -32768 "Sensor Fault";
