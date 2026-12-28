@@ -11,8 +11,14 @@
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
+#include <math.h>
 
-
+static const uint32_t FAN_MAX_DUTY = 1023;
+static const float FAN_ON_TEMP = 25.0;
+static const float FAN_OFF_TEMP = 22.0;
+static const float FAN_FULL_TEMP = 30.0;
+static const int CAN_TIMEOUT_MS = 3100;
 static QueueHandle_t RTOS_QUEUE;
 static bool twai_rx_cb(twai_node_handle_t handle, const twai_rx_done_event_data_t *edata, void *user_ctx)
 {
@@ -33,6 +39,11 @@ static bool twai_rx_cb(twai_node_handle_t handle, const twai_rx_done_event_data_
     }
     return xHigherPriorityTaskWoken;
 }
+static void set_fan_duty(uint32_t duty)
+{
+    ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,duty));
+    ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0));
+}
 void app_main(void)
 {
     RTOS_QUEUE = xQueueCreate(5,sizeof(uint16_t));
@@ -45,7 +56,7 @@ void app_main(void)
     twai_onchip_node_config_t node_config = {
     .io_cfg.tx = 32,             // TWAI TX GPIO pin
     .io_cfg.rx = 33,             // TWAI RX GPIO pin
-    .bit_timing.bitrate = 200000,  // 200 kbps bitrate
+    .bit_timing.bitrate = 250000,  // 250 kbps bitrate
     .tx_queue_depth = 5,     // Transmit queue depth set to 5
     .io_cfg.quanta_clk_out = -1,
     .io_cfg.bus_off_indicator = -1,
@@ -57,50 +68,58 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(twai_node_register_event_callbacks(node_hdl, &user_cbs, NULL));
     ESP_ERROR_CHECK(twai_node_enable(node_hdl));
-    gpio_config_t gpio_cfg = {
-        .mode = GPIO_MODE_OUTPUT,
-        .pin_bit_mask = 1ULL << 25,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type =  GPIO_INTR_DISABLE,
+    ledc_timer_config_t timer_cfg = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .freq_hz = 100,
+        .timer_num = LEDC_TIMER_0,
+        .clk_cfg = LEDC_AUTO_CLK, 
     };
-    ESP_ERROR_CHECK(gpio_config(&gpio_cfg));
-    gpio_num_t gpio_num = GPIO_NUM_25;
-    uint32_t level = 1;
-    ESP_ERROR_CHECK(gpio_set_level(gpio_num, level));
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_cfg));
+    ledc_channel_config_t channel_cfg = {
+        .gpio_num = 25,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = FAN_MAX_DUTY,
+        .hpoint = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel_cfg));
     while(true)
     {
         uint16_t incoming_readings;
         int16_t decoded_temp;
-        if(xQueueReceive(RTOS_QUEUE, &incoming_readings, pdMS_TO_TICKS(3100)) == pdTRUE)
+        if(xQueueReceive(RTOS_QUEUE, &incoming_readings, pdMS_TO_TICKS(CAN_TIMEOUT_MS)) == pdTRUE)
         {
             decoded_temp = incoming_readings;
             if(decoded_temp == INT16_MIN)
             {
                 printf("Error Detected: Possible short or disconnect\n");
-                level = 1;
-                ESP_ERROR_CHECK(gpio_set_level(gpio_num, level));
+                set_fan_duty(FAN_MAX_DUTY);
             }
             else
             {
                 double temp = decoded_temp/(double)100;
-                if(temp >= 25)
+                if(temp >= FAN_FULL_TEMP)
                 {
-                    level = 1;
+                    set_fan_duty(FAN_MAX_DUTY);
                 }
-                else if(temp <= 22)
+                else if (temp >= FAN_ON_TEMP)
                 {
-                    level = 0;
+                    set_fan_duty(roundf((1023*(((10*(double)temp)-200)/100))));
                 }
-                ESP_ERROR_CHECK(gpio_set_level(gpio_num, level));
+                else if (temp <= FAN_OFF_TEMP)
+                {
+                    set_fan_duty(0);
+                }
                 printf("Value: %.2fC\n", temp);
             }
         }
         else
         {
             printf("ERROR: CAN communication timeout\n");
-            level = 1;
-            ESP_ERROR_CHECK(gpio_set_level(gpio_num, level));
+            set_fan_duty(FAN_MAX_DUTY);;
         }
         
     }

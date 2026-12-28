@@ -1,3 +1,3 @@
 idf_component_register(SRCS "main.c"
-                       PRIV_REQUIRES spi_flash esp_adc esp_driver_twai esp_driver_gpio
+                       PRIV_REQUIRES spi_flash esp_adc esp_driver_twai esp_driver_gpio esp_driver_ledc
                        INCLUDE_DIRS "")
